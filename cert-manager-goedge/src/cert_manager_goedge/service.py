@@ -104,9 +104,12 @@ class ExternalCertBridgeService:
         # 3. Preflight DNS check before triggering ACME HTTP-01.
         if self._settings.dns_check_enabled:
             expected_cnames = list(self._settings.expected_cname_targets())
-            if payload.cnameTarget.strip():
-                expected_cnames.insert(0, payload.cnameTarget.strip())
             expected_ips = self._settings.expected_node_ips()
+            # Only fall back to Luna's cnameTarget when bridge has no explicit targets configured
+            # and cnameTarget is a concrete hostname (not a wildcard like "*.apage.dev").
+            candidate_cname = payload.cnameTarget.strip()
+            if not expected_cnames and not expected_ips and candidate_cname and "*" not in candidate_cname:
+                expected_cnames.append(candidate_cname)
             dns_failures: list[DomainEventResult] = []
             for domain in to_issue:
                 check = await verify_domain_dns(
