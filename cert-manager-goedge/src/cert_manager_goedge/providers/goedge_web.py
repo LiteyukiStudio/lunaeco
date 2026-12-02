@@ -296,7 +296,7 @@ class GoEdgeWebProvider:
                     "/servers/server/settings/serverNames",
                     {
                         "serverId": str(server_id),
-                        "serverNamesJSON": json.dumps(existing, ensure_ascii=False),
+                        "serverNames": json.dumps(existing, ensure_ascii=False),
                     },
                 )
                 logger.info("Bound %d new domain(s) to GoEdge Web server %d", len(targets), server_id)
@@ -333,7 +333,7 @@ class GoEdgeWebProvider:
                     "/servers/server/settings/serverNames",
                     {
                         "serverId": str(server_id),
-                        "serverNamesJSON": json.dumps(updated, ensure_ascii=False),
+                        "serverNames": json.dumps(updated, ensure_ascii=False),
                     },
                 )
                 logger.info("Removed domain(s) from GoEdge Web server %d", server_id)
