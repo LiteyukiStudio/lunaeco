@@ -7,6 +7,7 @@ import logging
 import re
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 
@@ -56,6 +57,7 @@ class GoEdgeWebProvider:
         self._auth_lock = asyncio.Lock()
         self._server_lock = asyncio.Lock()
         self._logged_in = False
+        self._background_tasks: set[asyncio.Task[Any]] = set()
 
     async def close(self) -> None:
         if self._owns_client:
@@ -150,16 +152,22 @@ class GoEdgeWebProvider:
         for attempt in range(2):
             await self._ensure_logged_in(force=(attempt == 1))
             csrf_token = await self._fetch_csrf_token()
+            headers = {"X-Requested-With": "XMLHttpRequest"}
+            request_kwargs: dict[str, Any] = {
+                "timeout": timeout or self._settings.goedge_api_timeout_seconds,
+            }
             if isinstance(form_data, list):
-                payload: Any = [("csrfToken", csrf_token), *form_data]
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+                request_kwargs["content"] = urlencode(
+                    [("csrfToken", csrf_token), *form_data]
+                ).encode("utf-8")
             else:
-                payload = {"csrfToken": csrf_token, **form_data}
+                request_kwargs["data"] = {"csrfToken": csrf_token, **form_data}
             try:
                 resp = await self._client.post(
                     path,
-                    headers={"X-Requested-With": "XMLHttpRequest"},
-                    data=payload,
-                    timeout=timeout or self._settings.goedge_api_timeout_seconds,
+                    headers=headers,
+                    **request_kwargs,
                 )
             except httpx.HTTPError as exc:
                 raise ProviderError(f"GoEdge Web POST {path} error: {exc}") from exc
@@ -387,9 +395,18 @@ class GoEdgeWebProvider:
         created = await self._post_tea("/servers/certs/acme/create", form_items)
         task_id = int(created.get("taskId") or 0)
         if task_id > 0:
+            task = asyncio.create_task(self._run_acme_task(task_id, normalized))
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+            logger.info("Scheduled GoEdge Web HTTP-01 ACME task %d for %s", task_id, normalized)
+
+    async def _run_acme_task(self, task_id: int, domains: list[str]) -> None:
+        try:
             await self._post_tea(
                 "/servers/certs/acme/run",
                 {"taskId": str(task_id)},
-                timeout=max(self._settings.goedge_api_timeout_seconds, 60.0),
+                timeout=max(self._settings.goedge_api_timeout_seconds, 90.0),
             )
-            logger.info("Triggered GoEdge Web HTTP-01 ACME task %d for %s", task_id, normalized)
+            logger.info("Completed GoEdge Web HTTP-01 ACME task %d for %s", task_id, domains)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("GoEdge Web HTTP-01 ACME task %d failed for %s: %s", task_id, domains, exc)
