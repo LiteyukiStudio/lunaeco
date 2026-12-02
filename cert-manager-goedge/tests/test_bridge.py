@@ -45,6 +45,7 @@ class _FakeProvider:
         self.certs = certs or []
         self.tasks = tasks or []
         self.bound: list[tuple[str, list[str]]] = []
+        self.bound_certs: list[tuple[str, list[int]]] = []
         self.removed: list[tuple[str, list[str]]] = []
         self.issued: list[tuple[str, list[str], str]] = []
 
@@ -62,6 +63,9 @@ class _FakeProvider:
 
     async def ensure_domains_bound(self, cluster_id: str, domains: list[str]) -> None:
         self.bound.append((cluster_id, domains))
+
+    async def ensure_certs_bound(self, cluster_id: str, cert_ids: list[int]) -> None:
+        self.bound_certs.append((cluster_id, cert_ids))
 
     async def remove_domains_bound(self, cluster_id: str, domains: list[str]) -> None:
         self.removed.append((cluster_id, domains))

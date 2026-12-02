@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from ..cert_match import CertRecord, normalize_domain
+from ..cert_match import CertRecord, find_best_covering_cert, normalize_domain
 from ..config import Settings
 from .base import ACMETaskState, ProviderError
 
@@ -292,14 +292,14 @@ class GoEdgeWebProvider:
                     if sub_norm:
                         present.add(sub_norm)
 
-            changed = False
+            added: list[str] = []
             for dom in targets:
                 if dom not in present:
                     existing.append({"name": dom, "type": "full", "subNames": []})
                     present.add(dom)
-                    changed = True
+                    added.append(dom)
 
-            if changed:
+            if added:
                 await self._post_tea(
                     "/servers/server/settings/serverNames",
                     {
@@ -307,7 +307,95 @@ class GoEdgeWebProvider:
                         "serverNames": json.dumps(existing, ensure_ascii=False),
                     },
                 )
-                logger.info("Bound %d new domain(s) to GoEdge Web server %d", len(targets), server_id)
+                logger.info(
+                    "Bound %d new domain(s) %s to GoEdge Web server %d (total=%d)",
+                    len(added),
+                    added,
+                    server_id,
+                    len(existing),
+                )
+            else:
+                logger.info(
+                    "Domain(s) %s already bound on GoEdge Web server %d (total=%d)",
+                    targets,
+                    server_id,
+                    len(existing),
+                )
+
+    async def ensure_certs_bound(self, cluster_id: str, cert_ids: list[int]) -> None:
+        server_id = self._settings.resolve_goedge_server_id(cluster_id)
+        unique_ids = sorted({int(cid) for cid in cert_ids if int(cid) > 0})
+        if server_id <= 0 or not unique_ids:
+            return
+
+        async with self._server_lock:
+            data = await self._get_tea_page(
+                "/servers/server/settings/https",
+                params={"serverId": server_id},
+            )
+            https_config = data.get("httpsConfig") or {}
+            if not isinstance(https_config, dict):
+                raise ProviderError(f"GoEdge Web server {server_id} returned invalid httpsConfig")
+
+            ssl_policy = dict(https_config.get("sslPolicy") or {})
+            if not ssl_policy:
+                ssl_policy = {
+                    "id": 0,
+                    "isOn": True,
+                    "certRefs": [],
+                    "http2Enabled": True,
+                    "http3Enabled": False,
+                    "minVersion": "TLS 1.2",
+                    "ocspIsOn": False,
+                    "clientAuthType": 0,
+                    "clientCARefs": [],
+                    "cipherSuitesIsOn": False,
+                    "cipherSuites": [],
+                }
+            # Strip hydrated cert blobs; EdgeAdmin RunPost persists certRefs/clientCARefs.
+            ssl_policy.pop("certs", None)
+            ssl_policy.pop("clientCACerts", None)
+
+            raw_refs = ssl_policy.get("certRefs") or []
+            cert_refs: list[dict[str, Any]] = [
+                dict(ref) for ref in raw_refs if isinstance(ref, dict) and int(ref.get("certId") or 0) > 0
+            ]
+            existing_ids = {int(ref["certId"]) for ref in cert_refs if ref.get("isOn", True)}
+            added_ids: list[int] = []
+            for cid in unique_ids:
+                if cid not in existing_ids:
+                    cert_refs.append({"isOn": True, "certId": cid})
+                    existing_ids.add(cid)
+                    added_ids.append(cid)
+
+            if not added_ids:
+                logger.info(
+                    "Certificate(s) %s already bound to GoEdge Web server %d HTTPS policy",
+                    unique_ids,
+                    server_id,
+                )
+                return
+
+            ssl_policy["certRefs"] = cert_refs
+            ssl_policy["isOn"] = True
+            addresses = https_config.get("addresses") or [{"protocol": "https", "portRange": "443"}]
+            is_on = bool(https_config.get("isOn", True))
+
+            await self._post_tea(
+                "/servers/server/settings/https",
+                {
+                    "serverId": str(server_id),
+                    "isOn": "1" if is_on else "0",
+                    "addresses": json.dumps(addresses, ensure_ascii=False),
+                    "sslPolicyJSON": json.dumps(ssl_policy, ensure_ascii=False),
+                },
+            )
+            logger.info(
+                "Bound certificate(s) %s to GoEdge Web server %d HTTPS policy (total=%d)",
+                added_ids,
+                server_id,
+                len(cert_refs),
+            )
 
     async def remove_domains_bound(self, cluster_id: str, domains: list[str]) -> None:
         server_id = self._settings.resolve_goedge_server_id(cluster_id)
@@ -395,12 +483,12 @@ class GoEdgeWebProvider:
         created = await self._post_tea("/servers/certs/acme/create", form_items)
         task_id = int(created.get("taskId") or 0)
         if task_id > 0:
-            task = asyncio.create_task(self._run_acme_task(task_id, normalized))
+            task = asyncio.create_task(self._run_acme_task(cluster_id, task_id, normalized))
             self._background_tasks.add(task)
             task.add_done_callback(self._background_tasks.discard)
             logger.info("Scheduled GoEdge Web HTTP-01 ACME task %d for %s", task_id, normalized)
 
-    async def _run_acme_task(self, task_id: int, domains: list[str]) -> None:
+    async def _run_acme_task(self, cluster_id: str, task_id: int, domains: list[str]) -> None:
         try:
             await self._post_tea(
                 "/servers/certs/acme/run",
@@ -408,5 +496,19 @@ class GoEdgeWebProvider:
                 timeout=max(self._settings.goedge_api_timeout_seconds, 90.0),
             )
             logger.info("Completed GoEdge Web HTTP-01 ACME task %d for %s", task_id, domains)
+            certs = await self.list_certificates()
+            now = datetime.now(UTC)
+            cert_ids: list[int] = []
+            for dom in domains:
+                cert, _, status = find_best_covering_cert(
+                    dom,
+                    certs,
+                    now=now,
+                    warning_days=self._settings.cert_expiring_warning_days,
+                )
+                if cert is not None and status in ("ready", "degraded"):
+                    cert_ids.append(cert.cert_id)
+            if cert_ids:
+                await self.ensure_certs_bound(cluster_id, cert_ids)
         except Exception as exc:  # noqa: BLE001
             logger.warning("GoEdge Web HTTP-01 ACME task %d failed for %s: %s", task_id, domains, exc)

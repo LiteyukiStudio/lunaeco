@@ -76,6 +76,7 @@ class ExternalCertBridgeService:
         now = datetime.now(UTC)
         results: list[DomainEventResult] = []
         to_issue: list[str] = []
+        covered_cert_ids: list[int] = []
 
         for domain in domains:
             if not payload.force:
@@ -86,6 +87,7 @@ class ExternalCertBridgeService:
                     warning_days=self._settings.cert_expiring_warning_days,
                 )
                 if cert is not None and cert_status == "ready":
+                    covered_cert_ids.append(cert.cert_id)
                     results.append(
                         DomainEventResult(
                             domain=domain,
@@ -97,6 +99,9 @@ class ExternalCertBridgeService:
                     )
                     continue
             to_issue.append(domain)
+
+        if covered_cert_ids:
+            await self._provider.ensure_certs_bound(payload.clusterId, covered_cert_ids)
 
         if not to_issue:
             return 200, DomainTLSEventResponse(action="skipped_covered", domains=results)

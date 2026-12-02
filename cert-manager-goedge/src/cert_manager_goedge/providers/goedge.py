@@ -230,6 +230,60 @@ class GoEdgeProvider:
                 )
                 logger.info("Bound %d new domain(s) to GoEdge server %d", len(targets), server_id)
 
+    async def ensure_certs_bound(self, cluster_id: str, cert_ids: list[int]) -> None:
+        server_id = self._settings.resolve_goedge_server_id(cluster_id)
+        unique_ids = sorted({int(cid) for cid in cert_ids if int(cid) > 0})
+        if server_id <= 0 or not unique_ids:
+            return
+
+        async with self._server_lock:
+            server_resp = await self._call("/ServerService/findEnabledServer", {"serverId": server_id})
+            server = server_resp.get("server") or {}
+            raw_https = server.get("httpsJSON")
+            if isinstance(raw_https, bytes):
+                raw_https = raw_https.decode("utf-8")
+            https_cfg = json.loads(raw_https) if isinstance(raw_https, str) and raw_https else {}
+            policy_ref = https_cfg.get("sslPolicyRef") or {}
+            policy_id = int(policy_ref.get("sslPolicyId") or 0)
+            if policy_id <= 0:
+                logger.warning("GoEdge server %d has no SSLPolicy configured; skipping cert bind", server_id)
+                return
+
+            policy_resp = await self._call(
+                "/SSLPolicyService/findEnabledSSLPolicyConfig",
+                {"sslPolicyId": policy_id, "ignoreData": True},
+            )
+            raw_policy = policy_resp.get("sslPolicyJSON")
+            if isinstance(raw_policy, bytes):
+                raw_policy = raw_policy.decode("utf-8")
+            policy = json.loads(raw_policy) if isinstance(raw_policy, str) and raw_policy else {}
+            raw_refs = policy.get("certRefs") or []
+            cert_refs = [dict(r) for r in raw_refs if isinstance(r, dict) and int(r.get("certId") or 0) > 0]
+            existing_ids = {int(r["certId"]) for r in cert_refs if r.get("isOn", True)}
+            added_ids = [cid for cid in unique_ids if cid not in existing_ids]
+            if not added_ids:
+                return
+            for cid in added_ids:
+                cert_refs.append({"isOn": True, "certId": cid})
+
+            await self._call(
+                "/SSLPolicyService/updateSSLPolicy",
+                {
+                    "sslPolicyId": policy_id,
+                    "http2Enabled": bool(policy.get("http2Enabled", True)),
+                    "http3Enabled": bool(policy.get("http3Enabled", False)),
+                    "minVersion": str(policy.get("minVersion") or "TLS 1.2"),
+                    "sslCertsJSON": json.dumps(cert_refs, ensure_ascii=False),
+                    "hstsJSON": json.dumps(policy.get("hsts"), ensure_ascii=False),
+                    "ocspIsOn": bool(policy.get("ocspIsOn", False)),
+                    "clientAuthType": int(policy.get("clientAuthType") or 0),
+                    "clientCACertsJSON": json.dumps(policy.get("clientCARefs") or [], ensure_ascii=False),
+                    "cipherSuitesIsOn": bool(policy.get("cipherSuitesIsOn", False)),
+                    "cipherSuites": policy.get("cipherSuites") or [],
+                },
+            )
+            logger.info("Bound certificate(s) %s to GoEdge server %d SSLPolicy %d", added_ids, server_id, policy_id)
+
     async def remove_domains_bound(self, cluster_id: str, domains: list[str]) -> None:
         server_id = self._settings.resolve_goedge_server_id(cluster_id)
         if server_id <= 0 or not domains:
