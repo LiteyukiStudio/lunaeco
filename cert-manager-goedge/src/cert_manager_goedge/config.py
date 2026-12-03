@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 
 from pydantic import Field, field_validator
@@ -17,9 +18,12 @@ class Settings(BaseSettings):
     port: int = 8095
     log_level: str = "INFO"
 
-    # Luna DevOps HMAC verification
+    # Luna DevOps HMAC verification (fail-closed by default)
     luna_signing_secret: str = ""
+    allow_insecure_no_auth: bool = False
     luna_timestamp_skew_seconds: int = Field(default=300, ge=30, le=3600)
+    max_request_body_bytes: int = Field(default=262144, ge=4096, le=4194304)
+    max_domains_per_request: int = Field(default=100, ge=1, le=500)
 
     # Provider selection: "goedge" (API AccessKey) or "goedge_web" (Admin Web Session)
     cert_provider: str = "goedge_web"
@@ -42,6 +46,7 @@ class Settings(BaseSettings):
 
     # ACME & certificate policy
     default_acme_email: str = ""
+    force_default_acme_email: bool = True
     goedge_acme_provider_code: str = "letsencrypt"
     goedge_acme_auto_renew: bool = True
     cert_expiring_warning_days: int = Field(default=7, ge=1, le=60)
@@ -56,6 +61,27 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_trailing_slash(cls, v: str) -> str:
         return v.strip().rstrip("/")
+
+    @field_validator("goedge_cluster_server_map")
+    @classmethod
+    def _validate_cluster_server_map(cls, v: str) -> str:
+        raw = v.strip()
+        if not raw:
+            return "{}"
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"GOEDGE_CLUSTER_SERVER_MAP must be valid JSON: {exc}") from exc
+        if not isinstance(data, dict):
+            raise TypeError("GOEDGE_CLUSTER_SERVER_MAP must be a JSON object")
+        for k, val in data.items():
+            if not str(k).strip():
+                continue
+            try:
+                int(val)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"GOEDGE_CLUSTER_SERVER_MAP value for {k!r} must be an integer") from exc
+        return raw
 
     def parsed_cluster_server_map(self) -> dict[str, int]:
         raw = self.goedge_cluster_server_map.strip()
@@ -80,4 +106,13 @@ class Settings(BaseSettings):
         ]
 
     def expected_node_ips(self) -> set[str]:
-        return {item.strip() for item in self.dns_expected_node_ips.split(",") if item.strip()}
+        result: set[str] = set()
+        for item in self.dns_expected_node_ips.split(","):
+            cleaned = item.strip()
+            if not cleaned:
+                continue
+            try:
+                result.add(ipaddress.ip_address(cleaned).compressed)
+            except ValueError:
+                result.add(cleaned)
+        return result

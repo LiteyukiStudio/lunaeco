@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import time
 from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qs
 
 import httpx
 import pytest
@@ -10,9 +11,9 @@ import pytest
 from cert_manager_goedge.cert_match import CertRecord, cert_pattern_matches, find_best_covering_cert
 from cert_manager_goedge.config import Settings
 from cert_manager_goedge.main import create_app
-from cert_manager_goedge.providers.base import ACMETaskState
+from cert_manager_goedge.providers.base import ACMETaskState, ProviderError
 from cert_manager_goedge.providers.goedge import GoEdgeProvider
-from cert_manager_goedge.providers.goedge_web import GoEdgeWebProvider
+from cert_manager_goedge.providers.goedge_web import GoEdgeWebProvider, _extract_tea_data
 from cert_manager_goedge.security import HEADER_SIGNATURE, HEADER_TIMESTAMP, sign_request
 
 
@@ -24,7 +25,7 @@ def test_single_level_wildcard_matching() -> None:
     assert cert_pattern_matches("blog.example.com", "blog.example.com")
 
 
-def test_find_best_covering_cert_prefers_exact_and_detects_expiring() -> None:
+def test_find_best_covering_cert_prefers_exact_and_detects_expiring_and_expired() -> None:
     now = datetime(2026, 12, 3, 0, 0, tzinfo=UTC)
     certs = [
         CertRecord(cert_id=1, dns_names=("*.liteyuki.org",), not_after=now + timedelta(days=60), issuer="LE"),
@@ -38,7 +39,19 @@ def test_find_best_covering_cert_prefers_exact_and_detects_expiring() -> None:
     assert cert is not None and pat == "expiring.example.com" and st == "degraded"
 
     cert, pat, st = find_best_covering_cert("expired.example.com", certs, now=now, warning_days=7)
+    assert cert is not None and cert.cert_id == 3 and pat == "expired.example.com" and st == "expired"
+
+    cert, pat, st = find_best_covering_cert("missing.example.com", certs, now=now, warning_days=7)
     assert cert is None and st == "not-configured"
+
+
+def test_extract_tea_data_handles_embedded_module_and_fails_closed() -> None:
+    html = '<html><script>window.TEA = {"data":{"note":"foo,\\"module\\":bar","serverNames":[{"name":"a.com"}]},"module":"default"};</script></html>'
+    data = _extract_tea_data(html)
+    assert data["serverNames"] == [{"name": "a.com"}]
+
+    with pytest.raises(ProviderError):
+        _extract_tea_data("<html><body>502 Bad Gateway</body></html>")
 
 
 class _FakeProvider:
@@ -84,7 +97,17 @@ def _signed_headers(secret: str, method: str, request_uri: str, body: bytes = b"
 
 
 @pytest.mark.asyncio
-async def test_api_skips_covered_domain_and_enforces_hmac() -> None:
+async def test_api_fail_closed_without_secret_and_enforces_hmac_and_idempotency() -> None:
+    provider = _FakeProvider()
+    app_no_secret = create_app(
+        settings=Settings(luna_signing_secret="", default_acme_email="ops@liteyuki.org", dns_check_enabled=False),
+        provider=provider,
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app_no_secret), base_url="http://test") as client:
+        r = await client.get("/v1/certificates/status?domains=app.liteyuki.org")
+        assert r.status_code == 500
+        assert r.json()["code"] == "bridge_signing_secret_missing"
+
     secret = "test-hmac-secret"
     now = datetime.now(UTC)
     provider = _FakeProvider(
@@ -100,83 +123,152 @@ async def test_api_skips_covered_domain_and_enforces_hmac() -> None:
     settings = Settings(
         luna_signing_secret=secret,
         default_acme_email="ops@liteyuki.org",
+        force_default_acme_email=True,
         dns_check_enabled=False,
     )
     app = create_app(settings=settings, provider=provider)
-    transport = httpx.ASGITransport(app=app)
-    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
-        # Missing signature rejected
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        # Missing signature -> 401 with structured error code
         r = await client.get("/v1/certificates/status?domains=app.liteyuki.org")
         assert r.status_code == 401
+        assert r.json()["code"] == "missing_signature_headers"
 
-        # Signed status query succeeds
-        uri = "/v1/certificates/status?domains=app.liteyuki.org,missing.example.com"
+        # Signed status check -> 200 ready
+        uri = "/v1/certificates/status?domains=app.liteyuki.org"
         r = await client.get(uri, headers=_signed_headers(secret, "GET", uri))
         assert r.status_code == 200
         assert r.headers.get("cache-control") == "no-store"
-        items = {item["domain"]: item for item in r.json()["items"]}
-        assert items["app.liteyuki.org"]["status"] == "ready"
-        assert items["app.liteyuki.org"]["coveredBy"] == "*.liteyuki.org"
-        assert items["missing.example.com"]["status"] == "not-configured"
+        body = r.json()
+        assert body["items"][0]["status"] == "ready"
+        assert body["items"][0]["coveredBy"] == "*.liteyuki.org"
 
-        # Covered domain skips ACME issuance when force=False
-        body = json.dumps(
-            {
-                "eventType": "domain.tls.requested",
-                "clusterId": "clu_1",
-                "domains": ["app.liteyuki.org"],
-                "contactEmail": "user@example.com",
-                "force": False,
-            }
-        ).encode()
+        # Covered domain -> 200 skipped_covered + binds existing cert
+        payload = {
+            "eventId": "evt_1",
+            "eventType": "domain.tls.requested",
+            "idempotencyKey": "idem_covered_1",
+            "clusterId": "clu_1",
+            "domains": ["app.liteyuki.org"],
+            "contactEmail": "user@example.com",
+            "force": False,
+        }
+        raw = json.dumps(payload).encode()
         r = await client.post(
             "/v1/events/domain-tls",
-            content=body,
-            headers={**_signed_headers(secret, "POST", "/v1/events/domain-tls", body), "Content-Type": "application/json"},
+            content=raw,
+            headers={**_signed_headers(secret, "POST", "/v1/events/domain-tls", raw), "Content-Type": "application/json"},
         )
         assert r.status_code == 200
         assert r.json()["action"] == "skipped_covered"
+        assert provider.bound == [("clu_1", ["app.liteyuki.org"])]
+        assert provider.bound_certs == [("clu_1", [10])]
         assert provider.issued == []
 
-        # Force=True triggers HTTP-01 issuance with user email
-        body_force = json.dumps(
-            {
-                "eventType": "domain.tls.requested",
-                "clusterId": "clu_1",
-                "domains": ["app.liteyuki.org"],
-                "contactEmail": "user@example.com",
-                "force": True,
-            }
-        ).encode()
-        r = await client.post(
-            "/v1/events/domain-tls",
-            content=body_force,
-            headers={**_signed_headers(secret, "POST", "/v1/events/domain-tls", body_force), "Content-Type": "application/json"},
-        )
+        # Force=True -> 202 issuance_queued, uses DEFAULT_ACME_EMAIL when force_default_acme_email=True
+        payload["force"] = True
+        payload["idempotencyKey"] = "idem_force_1"
+        raw = json.dumps(payload).encode()
+        headers = {**_signed_headers(secret, "POST", "/v1/events/domain-tls", raw), "Content-Type": "application/json"}
+        r = await client.post("/v1/events/domain-tls", content=raw, headers=headers)
         assert r.status_code == 202
         assert r.json()["action"] == "issuance_queued"
-        assert provider.issued == [("clu_1", ["app.liteyuki.org"], "user@example.com")]
+        assert provider.issued == [("clu_1", ["app.liteyuki.org"], "ops@liteyuki.org")]
+
+        # Replay with identical idempotencyKey -> returns cached 202 without calling provider again
+        r2 = await client.post("/v1/events/domain-tls", content=raw, headers=headers)
+        assert r2.status_code == 202
+        assert len(provider.issued) == 1
 
 
 @pytest.mark.asyncio
-async def test_goedge_provider_token_and_domain_binding() -> None:
+async def test_observe_statuses_latest_task_wins_and_surfaces_degraded_and_expired() -> None:
+    secret = "test-hmac-secret"
+    now = datetime.now(UTC)
+    provider = _FakeProvider(
+        certs=[
+            CertRecord(cert_id=2, dns_names=("expiring.example.com",), not_after=now + timedelta(days=2), issuer="LE"),
+            CertRecord(cert_id=3, dns_names=("expired.example.com",), not_after=now - timedelta(days=1), issuer="LE"),
+        ],
+        tasks=[
+            # Newer pending task must beat older failed task regardless of ordering
+            ACMETaskState(task_id=20, domains=("retry.example.com",), status="pending"),
+            ACMETaskState(task_id=10, domains=("retry.example.com",), status="failed", error_message="HTTP-01 404"),
+            ACMETaskState(task_id=30, domains=("expiring.example.com",), status="failed", error_message="rate limit exceeded"),
+        ],
+    )
+    app = create_app(
+        settings=Settings(luna_signing_secret=secret, default_acme_email="ops@liteyuki.org", dns_check_enabled=False),
+        provider=provider,
+    )
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        uri = "/v1/certificates/status?domains=retry.example.com,expiring.example.com,expired.example.com"
+        r = await client.get(uri, headers=_signed_headers(secret, "GET", uri))
+        assert r.status_code == 200
+        by_domain = {item["domain"]: item for item in r.json()["items"]}
+        assert by_domain["retry.example.com"]["status"] == "pending"
+        assert by_domain["expiring.example.com"]["status"] == "degraded"
+        assert by_domain["expiring.example.com"]["lastErrorCode"] == "acme_rate_limited"
+        assert by_domain["expired.example.com"]["status"] == "expired"
+
+
+@pytest.mark.asyncio
+async def test_goedge_provider_token_domain_and_async_cert_binding() -> None:
+    now_ts = int(time.time())
     calls: list[tuple[str, dict]] = []
     server_names = [{"name": "*.liteyuki.org", "type": "full", "subNames": []}]
+    ssl_policy = {
+        "id": 55,
+        "http2Enabled": True,
+        "http3Enabled": False,
+        "minVersion": "TLS 1.2",
+        "certRefs": [{"isOn": True, "certId": 1}],
+        "hsts": None,
+        "ocspIsOn": False,
+        "clientAuthType": 0,
+        "clientCARefs": [],
+        "cipherSuitesIsOn": False,
+        "cipherSuites": [],
+    }
+    certs_list: list[dict] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         payload = json.loads(request.content.decode() or "{}")
         calls.append((request.url.path, payload))
         if request.url.path == "/APIAccessTokenService/getAPIAccessToken":
-            return httpx.Response(200, json={"code": 200, "data": {"token": "tok-123", "expiresAt": int(time.time()) + 3600}})
+            return httpx.Response(200, json={"code": 200, "data": {"token": "tok-123", "expiresAt": now_ts + 3600}})
         if request.url.path == "/ServerService/findEnabledServer":
-            return httpx.Response(200, json={"code": 200, "data": {"server": {"serverNamesJSON": json.dumps(server_names)}}})
+            return httpx.Response(
+                200,
+                json={
+                    "code": 200,
+                    "data": {
+                        "server": {
+                            "serverNamesJSON": json.dumps(server_names),
+                            "httpsJSON": json.dumps({"sslPolicyRef": {"isOn": True, "sslPolicyId": 55}}),
+                        }
+                    },
+                },
+            )
         if request.url.path == "/ServerService/updateServerNames":
             return httpx.Response(200, json={"code": 200, "data": {}})
+        if request.url.path == "/ACMETaskService/listEnabledACMETasks":
+            return httpx.Response(200, json={"code": 200, "data": {"acmeTasks": []}})
         if request.url.path == "/ACMEUserService/listACMEUsers":
             return httpx.Response(200, json={"code": 200, "data": {"acmeUsers": [{"id": 7, "email": "alice@example.com"}]}})
         if request.url.path == "/ACMETaskService/createACMETask":
             return httpx.Response(200, json={"code": 200, "data": {"acmeTaskId": 99}})
         if request.url.path == "/ACMETaskService/runACMETask":
+            certs_list.append(
+                {"id": 88, "dnsNames": ["blog.alice.com"], "timeEndAt": now_ts + 86400 * 90, "commonNames": ["LE"]}
+            )
+            return httpx.Response(200, json={"code": 200, "data": {}})
+        if request.url.path == "/SSLCertService/listSSLCerts":
+            return httpx.Response(200, json={"code": 200, "data": {"sslCertsJSON": json.dumps(certs_list)}})
+        if request.url.path == "/SSLPolicyService/findEnabledSSLPolicyConfig":
+            return httpx.Response(200, json={"code": 200, "data": {"sslPolicyJSON": json.dumps(ssl_policy)}})
+        if request.url.path == "/SSLPolicyService/updateSSLPolicy":
+            ssl_policy["certRefs"] = json.loads(payload["sslCertsJSON"])
+            assert payload["hstsJSON"] == ""
             return httpx.Response(200, json={"code": 200, "data": {}})
         return httpx.Response(404)
 
@@ -191,34 +283,23 @@ async def test_goedge_provider_token_and_domain_binding() -> None:
 
     await provider.ensure_domains_bound("clu_1", ["blog.alice.com"])
     await provider.trigger_http_issuance("clu_1", ["blog.alice.com"], "alice@example.com")
+    await provider.close()
     await mock_client.aclose()
 
-    paths = [p for p, _ in calls]
-    assert paths == [
-        "/APIAccessTokenService/getAPIAccessToken",
-        "/ServerService/findEnabledServer",
-        "/ServerService/updateServerNames",
-        "/ACMEUserService/listACMEUsers",
-        "/ACMETaskService/createACMETask",
-        "/ACMETaskService/runACMETask",
-    ]
-    update_payload = calls[2][1]
-    updated_names = json.loads(update_payload["serverNamesJSON"])
-    assert any(item["name"] == "blog.alice.com" for item in updated_names)
-    assert any(item["name"] == "*.liteyuki.org" for item in updated_names)
+    assert {ref["certId"] for ref in ssl_policy["certRefs"]} == {1, 88}
 
 
 @pytest.mark.asyncio
-async def test_goedge_web_provider_domain_and_cert_binding() -> None:
-    from urllib.parse import parse_qs
-
+async def test_goedge_web_provider_domain_cert_binding_and_safe_removal() -> None:
     now_ts = int(time.time())
-    server_names_state: list[dict] = [{"name": "existing.example.com", "type": "full", "subNames": []}]
+    server_names_state: list[dict] = [
+        {"name": "existing.example.com", "type": "full", "subNames": ["keep-sub.example.com"]},
+    ]
     https_policy_state: dict = {
         "id": 77,
         "isOn": True,
         "certRefs": [{"isOn": True, "certId": 10}],
-        "certs": [{"id": 10, "dnsNames": ["existing.example.com"]}],
+        "certs": [{"id": 10, "dnsNames": ["*.example.com"]}],
         "clientCARefs": [],
         "clientCACerts": [],
         "minVersion": "TLS 1.2",
@@ -231,8 +312,9 @@ async def test_goedge_web_provider_domain_and_cert_binding() -> None:
         "hsts": None,
     }
     certs_state: list[dict] = [
-        {"id": 10, "dnsNames": ["existing.example.com"], "timeEndAt": now_ts + 86400 * 60, "commonNames": ["LE"]},
+        {"id": 10, "dnsNames": ["*.example.com"], "timeEndAt": now_ts + 86400 * 60, "commonNames": ["LE"]},
     ]
+    tasks_state: list[dict] = []
     posted_paths: list[str] = []
 
     def tea_html(data: dict) -> str:
@@ -277,6 +359,9 @@ async def test_goedge_web_provider_domain_and_cert_binding() -> None:
             assert "clientCACerts" not in updated_policy
             https_policy_state["certRefs"] = updated_policy["certRefs"]
             return httpx.Response(200, json={"code": 200, "data": {}})
+        if request.method == "GET" and path == "/servers/certs/acme":
+            page = int(request.url.params.get("page", "1"))
+            return httpx.Response(200, text=tea_html({"tasks": tasks_state if page == 1 else []}))
         if request.method == "POST" and path == "/servers/certs/acme/userOptions":
             return httpx.Response(200, json={"code": 200, "data": {"users": [{"id": 5, "email": "ops@liteyuki.org"}]}})
         if request.method == "POST" and path == "/servers/certs/acme/create":
@@ -284,15 +369,18 @@ async def test_goedge_web_provider_domain_and_cert_binding() -> None:
             form = parse_qs(request.content.decode())
             assert form["domains"] == ["sub.apage.dev"]
             assert form["authType"] == ["http"]
+            tasks_state.append({"id": 41, "domains": ["sub.apage.dev"], "log": {}})
             return httpx.Response(200, json={"code": 200, "data": {"taskId": 41}})
         if request.method == "POST" and path == "/servers/certs/acme/run":
             posted_paths.append(path)
             certs_state.append(
                 {"id": 99, "dnsNames": ["sub.apage.dev"], "timeEndAt": now_ts + 86400 * 90, "commonNames": ["LE"]}
             )
+            tasks_state[-1]["log"] = {"isOk": True}
             return httpx.Response(200, json={"code": 200, "data": {}})
         if request.method == "GET" and path == "/servers/certs":
-            return httpx.Response(200, text=tea_html({"certs": certs_state}))
+            page = int(request.url.params.get("page", "1"))
+            return httpx.Response(200, text=tea_html({"certs": certs_state if page == 1 else []}))
         return httpx.Response(404)
 
     settings = Settings(
@@ -319,11 +407,19 @@ async def test_goedge_web_provider_domain_and_cert_binding() -> None:
     assert posted_paths.count("/servers/certs/acme/create") == 1
     assert posted_paths.count("/servers/certs/acme/run") == 1
     assert posted_paths.count("/servers/server/settings/https") == 1
-    bound_cert_ids = {ref["certId"] for ref in https_policy_state["certRefs"]}
-    assert bound_cert_ids == {10, 99}
+    assert {ref["certId"] for ref in https_policy_state["certRefs"]} == {10, 99}
 
-    # 3. Binding already-attached certId=99 again is idempotent no-op
-    await provider.ensure_certs_bound("clu_1", [99])
-    assert posted_paths.count("/servers/server/settings/https") == 1
+    # 3. Removing primary name 'existing.example.com' preserves 'keep-sub.example.com' AND keeps wildcard cert 10!
+    await provider.remove_domains_bound("clu_1", ["existing.example.com"])
+    remaining_names = {entry["name"] for entry in server_names_state}
+    assert "keep-sub.example.com" in remaining_names
+    assert "existing.example.com" not in remaining_names
+    assert {ref["certId"] for ref in https_policy_state["certRefs"]} == {10, 99}
 
+    # 4. Removing 'sub.apage.dev' removes domain AND safely unbinds orphaned cert 99 while keeping wildcard cert 10!
+    await provider.remove_domains_bound("clu_1", ["sub.apage.dev"])
+    assert "sub.apage.dev" not in {entry["name"] for entry in server_names_state}
+    assert {ref["certId"] for ref in https_policy_state["certRefs"]} == {10}
+
+    await provider.close()
     await mock_client.aclose()

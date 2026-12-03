@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from ..cert_match import CertRecord, find_best_covering_cert, normalize_domain
+from ..cert_match import CertRecord, cert_pattern_matches, find_best_covering_cert, normalize_domain
 from ..config import Settings
 from .base import ACMETaskState, ProviderError
 
@@ -21,19 +21,33 @@ _DEFAULT_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-_TEA_DATA_RE = re.compile(r'"data":(\{.*?\}),"module"', re.DOTALL)
+_TEA_DATA_START_RE = re.compile(r'"data"\s*:\s*\{')
 _LOGIN_TOKEN_RE = re.compile(r'"token":"([^"]+)"')
+_AUTH_EXPIRED_STATUSES = (301, 302, 303, 307, 401, 403)
+_MAX_PAGES = 50
 
 
 def _extract_tea_data(html: str) -> dict[str, Any]:
-    match = _TEA_DATA_RE.search(html)
-    if not match:
-        return {}
+    decoder = json.JSONDecoder()
+    for match in _TEA_DATA_START_RE.finditer(html):
+        brace_idx = match.end() - 1
+        try:
+            obj, _ = decoder.raw_decode(html, brace_idx)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    raise ProviderError("Failed to parse TeaWeb page data from GoEdge HTML response")
+
+
+def _parse_json_response(resp: httpx.Response, context: str) -> dict[str, Any]:
     try:
-        data = json.loads(match.group(1))
-        return data if isinstance(data, dict) else {}
-    except json.JSONDecodeError:
-        return {}
+        body = resp.json()
+    except ValueError as exc:
+        raise ProviderError(f"GoEdge Web {context} returned non-JSON response (HTTP {resp.status_code})") from exc
+    if not isinstance(body, dict):
+        raise ProviderError(f"GoEdge Web {context} returned unexpected JSON root type")
+    return body
 
 
 class GoEdgeWebProvider:
@@ -56,45 +70,79 @@ class GoEdgeWebProvider:
         )
         self._auth_lock = asyncio.Lock()
         self._server_lock = asyncio.Lock()
-        self._logged_in = False
+        self._acme_user_lock = asyncio.Lock()
+        self._auth_epoch = 0
         self._background_tasks: set[asyncio.Task[Any]] = set()
+        self._running_task_ids: set[int] = set()
 
     async def close(self) -> None:
+        if self._background_tasks:
+            pending_tasks = list(self._background_tasks)
+            logger.info("Draining %d background ACME task(s) before shutdown...", len(pending_tasks))
+            done, pending = await asyncio.wait(pending_tasks, timeout=15.0)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            _ = done
         if self._owns_client:
             await self._client.aclose()
 
-    async def _fetch_csrf_token(self) -> str:
-        resp = await self._client.get(
-            "/csrf/token",
-            headers={"X-Requested-With": "XMLHttpRequest"},
-        )
-        if resp.status_code != 200:
-            raise ProviderError(f"GoEdge Web /csrf/token returned HTTP {resp.status_code}")
-        body = resp.json()
-        token = str((body.get("data") or {}).get("token") or "").strip()
-        if not token:
-            raise ProviderError("GoEdge Web returned empty csrfToken")
-        return token
+    def _require_server_id(self, cluster_id: str) -> int:
+        server_id = self._settings.resolve_goedge_server_id(cluster_id)
+        if server_id <= 0:
+            raise ProviderError(
+                f"No GoEdge serverId configured for cluster {cluster_id!r} "
+                "(set GOEDGE_CLUSTER_SERVER_MAP or GOEDGE_DEFAULT_SERVER_ID)"
+            )
+        return server_id
 
-    async def _ensure_logged_in(self, force: bool = False) -> None:
-        if self._logged_in and not force:
-            return
+    async def _fetch_csrf_token(self) -> str:
+        try:
+            resp = await self._client.get(
+                "/csrf/token",
+                headers={"X-Requested-With": "XMLHttpRequest"},
+            )
+        except httpx.HTTPError as exc:
+            raise ProviderError(f"GoEdge Web CSRF token request error: {exc}") from exc
+        if resp.status_code != 200:
+            raise ProviderError(f"GoEdge Web CSRF token request failed: HTTP {resp.status_code}")
+        body = _parse_json_response(resp, "GET /csrf/token")
+        token = (body.get("data") or {}).get("token") or ""
+        if not token:
+            raise ProviderError("GoEdge Web returned empty CSRF token")
+        return str(token)
+
+    async def _ensure_logged_in(self, *, failed_epoch: int | None = None) -> int:
+        if failed_epoch is None and self._auth_epoch > 0:
+            return self._auth_epoch
         async with self._auth_lock:
-            if self._logged_in and not force:
-                return
+            if failed_epoch is None and self._auth_epoch > 0:
+                return self._auth_epoch
+            if failed_epoch is not None and self._auth_epoch != failed_epoch:
+                return self._auth_epoch
+
             username = self._settings.goedge_web_username.strip()
-            password = self._settings.goedge_web_password.strip()
+            password = self._settings.goedge_web_password
             if not username or not password:
-                raise ProviderError("GoEdge Web credentials (username/password) are not configured")
+                raise ProviderError("GOEDGE_WEB_USERNAME and GOEDGE_WEB_PASSWORD must be configured")
+
             try:
                 page = await self._client.get("/")
             except httpx.HTTPError as exc:
-                raise ProviderError(f"GoEdge Web login page error: {exc}") from exc
+                raise ProviderError(f"GoEdge Web login page unreachable: {exc}") from exc
             if page.status_code != 200:
                 raise ProviderError(f"GoEdge Web login page returned HTTP {page.status_code}")
 
-            m = _LOGIN_TOKEN_RE.search(page.text)
-            login_token = m.group(1) if m else ""
+            match = _LOGIN_TOKEN_RE.search(page.text)
+            if not match:
+                # Already authenticated and redirected to dashboard HTML.
+                if "signIn" not in page.text and "/servers" in page.text:
+                    self._auth_epoch += 1
+                    return self._auth_epoch
+                raise ProviderError("GoEdge Web login page did not expose a login token")
+
+            login_token = match.group(1)
             csrf_token = await self._fetch_csrf_token()
             pw_md5 = hashlib.md5(password.encode("utf-8")).hexdigest()
 
@@ -115,29 +163,31 @@ class GoEdgeWebProvider:
 
             if resp.status_code != 200:
                 raise ProviderError(f"GoEdge Web login returned HTTP {resp.status_code}")
-            body = resp.json()
+            body = _parse_json_response(resp, "POST / (login)")
             if body.get("code") != 200:
                 raise ProviderError(f"GoEdge Web login failed: {body.get('message', 'unknown error')}")
             if (body.get("data") or {}).get("requireOTP"):
                 raise ProviderError("GoEdge Web account requires OTP; cannot authenticate automatically")
-            self._logged_in = True
+            self._auth_epoch += 1
+            return self._auth_epoch
 
     async def _get_tea_page(self, path: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
+        failed_epoch: int | None = None
         for attempt in range(2):
-            await self._ensure_logged_in(force=(attempt == 1))
+            epoch = await self._ensure_logged_in(failed_epoch=failed_epoch)
             try:
                 resp = await self._client.get(path, params=params)
             except httpx.HTTPError as exc:
                 raise ProviderError(f"GoEdge Web GET {path} error: {exc}") from exc
 
-            if resp.status_code in (301, 302, 303, 307) and attempt == 0:
-                self._logged_in = False
+            if resp.status_code in _AUTH_EXPIRED_STATUSES and attempt == 0:
+                failed_epoch = epoch
                 continue
             if resp.status_code != 200:
                 raise ProviderError(f"GoEdge Web GET {path} returned HTTP {resp.status_code}")
             data = _extract_tea_data(resp.text)
             if data.get("menu") == "signIn" and attempt == 0:
-                self._logged_in = False
+                failed_epoch = epoch
                 continue
             return data
         raise ProviderError(f"GoEdge Web GET {path} failed after re-login")
@@ -149,8 +199,9 @@ class GoEdgeWebProvider:
         *,
         timeout: float | None = None,
     ) -> dict[str, Any]:
+        failed_epoch: int | None = None
         for attempt in range(2):
-            await self._ensure_logged_in(force=(attempt == 1))
+            epoch = await self._ensure_logged_in(failed_epoch=failed_epoch)
             csrf_token = await self._fetch_csrf_token()
             headers = {"X-Requested-With": "XMLHttpRequest"}
             request_kwargs: dict[str, Any] = {
@@ -172,15 +223,15 @@ class GoEdgeWebProvider:
             except httpx.HTTPError as exc:
                 raise ProviderError(f"GoEdge Web POST {path} error: {exc}") from exc
 
-            if resp.status_code in (301, 302, 401, 403) and attempt == 0:
-                self._logged_in = False
+            if resp.status_code in _AUTH_EXPIRED_STATUSES and attempt == 0:
+                failed_epoch = epoch
                 continue
             if resp.status_code != 200:
                 raise ProviderError(f"GoEdge Web POST {path} returned HTTP {resp.status_code}")
-            body = resp.json()
+            body = _parse_json_response(resp, f"POST {path}")
             code = body.get("code")
             if code in (401, 403) and attempt == 0:
-                self._logged_in = False
+                failed_epoch = epoch
                 continue
             if code != 200:
                 raise ProviderError(f"GoEdge Web POST {path} error ({code}): {body.get('message', '')}")
@@ -193,75 +244,83 @@ class GoEdgeWebProvider:
     async def list_certificates(self) -> list[CertRecord]:
         certs: list[CertRecord] = []
         seen_ids: set[int] = set()
-        for page_num in range(1, 51):
+        for page in range(1, _MAX_PAGES + 1):
             data = await self._get_tea_page(
                 "/servers/certs",
-                params={"type": "available", "page": page_num},
+                params={"page": page},
             )
             raw_list = data.get("certs") or []
             if not raw_list:
                 break
             added = 0
             for item in raw_list:
-                cert_id = int(item.get("id") or 0)
-                if cert_id in seen_ids:
+                cid = int(item.get("id") or 0)
+                if cid <= 0 or cid in seen_ids:
                     continue
-                seen_ids.add(cert_id)
+                seen_ids.add(cid)
                 added += 1
                 dns_names = tuple(
-                    normalize_domain(name)
-                    for name in (item.get("dnsNames") or [])
-                    if isinstance(name, str) and name.strip()
+                    normalize_domain(str(d))
+                    for d in (item.get("dnsNames") or [])
+                    if str(d).strip()
                 )
-                end_ts = item.get("timeEndAt")
-                not_after = (
-                    datetime.fromtimestamp(int(end_ts), tz=UTC)
-                    if end_ts and int(end_ts) > 0
-                    else None
-                )
+                end_ts = int(item.get("timeEndAt") or 0)
+                not_after = datetime.fromtimestamp(end_ts, tz=UTC) if end_ts > 0 else None
                 common_names = item.get("commonNames") or []
                 issuer = str(common_names[0]) if common_names else str(item.get("name") or "")
                 certs.append(
                     CertRecord(
-                        cert_id=cert_id,
+                        cert_id=cid,
                         dns_names=dns_names,
                         not_after=not_after,
                         issuer=issuer,
                         is_on=bool(item.get("isOn", True)),
                     )
                 )
-            if added == 0 or len(raw_list) < 10:
+            if added == 0:
                 break
         return certs
 
     async def list_acme_tasks(self) -> list[ACMETaskState]:
-        data = await self._get_tea_page("/servers/certs/acme")
-        raw_tasks = data.get("tasks") or []
         tasks: list[ACMETaskState] = []
-        for item in raw_tasks:
-            domains = tuple(
-                normalize_domain(d)
-                for d in (item.get("domains") or [])
-                if isinstance(d, str) and d.strip()
-            )
-            log = item.get("log") or {}
-            if not log:
-                status = "pending"
-                err_msg = ""
-            elif bool(log.get("isOk")):
-                status = "succeeded"
-                err_msg = ""
-            else:
-                status = "failed"
-                err_msg = str(log.get("error") or "acme_task_failed")
-            tasks.append(
-                ACMETaskState(
-                    task_id=int(item.get("id") or 0),
-                    domains=domains,
-                    status=status,
-                    error_message=err_msg,
+        seen_ids: set[int] = set()
+        for page in range(1, _MAX_PAGES + 1):
+            data = await self._get_tea_page("/servers/certs/acme", params={"page": page})
+            raw_list = data.get("tasks") or []
+            if not raw_list:
+                break
+            added = 0
+            for item in raw_list:
+                tid = int(item.get("id") or 0)
+                if tid <= 0 or tid in seen_ids:
+                    continue
+                seen_ids.add(tid)
+                added += 1
+                domains = tuple(
+                    normalize_domain(str(d))
+                    for d in (item.get("domains") or [])
+                    if str(d).strip()
                 )
-            )
+                log = item.get("log") or {}
+                if not log:
+                    status = "pending"
+                    err_msg = ""
+                elif bool(log.get("isOk")):
+                    status = "succeeded"
+                    err_msg = ""
+                else:
+                    status = "failed"
+                    err_msg = str(log.get("error") or "acme_task_failed")
+                tasks.append(
+                    ACMETaskState(
+                        task_id=tid,
+                        domains=domains,
+                        status=status,
+                        error_message=err_msg,
+                    )
+                )
+            if added == 0:
+                break
         return tasks
 
     async def _find_server_names(self, server_id: int) -> list[dict[str, Any]]:
@@ -269,13 +328,19 @@ class GoEdgeWebProvider:
             "/servers/server/settings/serverNames",
             params={"serverId": server_id},
         )
-        raw = data.get("serverNames") or []
-        return raw if isinstance(raw, list) else []
+        if "serverNames" not in data:
+            raise ProviderError(f"GoEdge Web server {server_id} page missing 'serverNames' field")
+        raw = data["serverNames"]
+        if raw is None:
+            return []
+        if not isinstance(raw, list):
+            raise ProviderError(f"GoEdge Web server {server_id} returned invalid 'serverNames' type")
+        return raw
 
     async def ensure_domains_bound(self, cluster_id: str, domains: list[str]) -> None:
-        server_id = self._settings.resolve_goedge_server_id(cluster_id)
-        if server_id <= 0 or not domains:
+        if not domains:
             return
+        server_id = self._require_server_id(cluster_id)
         targets = [normalize_domain(d) for d in domains if d.strip()]
         if not targets:
             return
@@ -322,53 +387,53 @@ class GoEdgeWebProvider:
                     len(existing),
                 )
 
+    async def _fetch_https_policy(self, server_id: int) -> tuple[dict[str, Any], dict[str, Any]]:
+        data = await self._get_tea_page(
+            "/servers/server/settings/https",
+            params={"serverId": server_id},
+        )
+        https_config = data.get("httpsConfig")
+        if not isinstance(https_config, dict):
+            raise ProviderError(f"GoEdge Web server {server_id} page missing valid 'httpsConfig'")
+        raw_policy = https_config.get("sslPolicy")
+        if not isinstance(raw_policy, dict) or int(raw_policy.get("id") or 0) <= 0:
+            raise ProviderError(
+                f"GoEdge Web server {server_id} has no initialized HTTPS SSLPolicy; "
+                "enable HTTPS on the server in GoEdge before attaching certificates"
+            )
+        ssl_policy = dict(raw_policy)
+        ssl_policy.pop("certs", None)
+        ssl_policy.pop("clientCACerts", None)
+        return https_config, ssl_policy
+
     async def ensure_certs_bound(self, cluster_id: str, cert_ids: list[int]) -> None:
-        server_id = self._settings.resolve_goedge_server_id(cluster_id)
         unique_ids = sorted({int(cid) for cid in cert_ids if int(cid) > 0})
-        if server_id <= 0 or not unique_ids:
+        if not unique_ids:
             return
+        server_id = self._require_server_id(cluster_id)
 
         async with self._server_lock:
-            data = await self._get_tea_page(
-                "/servers/server/settings/https",
-                params={"serverId": server_id},
-            )
-            https_config = data.get("httpsConfig") or {}
-            if not isinstance(https_config, dict):
-                raise ProviderError(f"GoEdge Web server {server_id} returned invalid httpsConfig")
-
-            ssl_policy = dict(https_config.get("sslPolicy") or {})
-            if not ssl_policy:
-                ssl_policy = {
-                    "id": 0,
-                    "isOn": True,
-                    "certRefs": [],
-                    "http2Enabled": True,
-                    "http3Enabled": False,
-                    "minVersion": "TLS 1.2",
-                    "ocspIsOn": False,
-                    "clientAuthType": 0,
-                    "clientCARefs": [],
-                    "cipherSuitesIsOn": False,
-                    "cipherSuites": [],
-                }
-            # Strip hydrated cert blobs; EdgeAdmin RunPost persists certRefs/clientCARefs.
-            ssl_policy.pop("certs", None)
-            ssl_policy.pop("clientCACerts", None)
-
+            https_config, ssl_policy = await self._fetch_https_policy(server_id)
             raw_refs = ssl_policy.get("certRefs") or []
             cert_refs: list[dict[str, Any]] = [
                 dict(ref) for ref in raw_refs if isinstance(ref, dict) and int(ref.get("certId") or 0) > 0
             ]
-            existing_ids = {int(ref["certId"]) for ref in cert_refs if ref.get("isOn", True)}
-            added_ids: list[int] = []
-            for cid in unique_ids:
-                if cid not in existing_ids:
-                    cert_refs.append({"isOn": True, "certId": cid})
-                    existing_ids.add(cid)
-                    added_ids.append(cid)
+            ref_by_id = {int(ref["certId"]): ref for ref in cert_refs}
 
-            if not added_ids:
+            changed_ids: list[int] = []
+            for cid in unique_ids:
+                existing_ref = ref_by_id.get(cid)
+                if existing_ref is not None:
+                    if not existing_ref.get("isOn", True):
+                        existing_ref["isOn"] = True
+                        changed_ids.append(cid)
+                else:
+                    new_ref = {"isOn": True, "certId": cid}
+                    cert_refs.append(new_ref)
+                    ref_by_id[cid] = new_ref
+                    changed_ids.append(cid)
+
+            if not changed_ids:
                 logger.info(
                     "Certificate(s) %s already bound to GoEdge Web server %d HTTPS policy",
                     unique_ids,
@@ -392,15 +457,70 @@ class GoEdgeWebProvider:
             )
             logger.info(
                 "Bound certificate(s) %s to GoEdge Web server %d HTTPS policy (total=%d)",
-                added_ids,
+                changed_ids,
                 server_id,
                 len(cert_refs),
             )
 
-    async def remove_domains_bound(self, cluster_id: str, domains: list[str]) -> None:
-        server_id = self._settings.resolve_goedge_server_id(cluster_id)
-        if server_id <= 0 or not domains:
+    async def _unbind_orphaned_certs_locked(
+        self,
+        server_id: int,
+        removed: set[str],
+        remaining: set[str],
+    ) -> None:
+        try:
+            https_config, ssl_policy = await self._fetch_https_policy(server_id)
+        except ProviderError as exc:
+            logger.warning("Skipping orphaned cert unbind on server %d: %s", server_id, exc)
             return
+
+        raw_refs = ssl_policy.get("certRefs") or []
+        cert_refs = [dict(ref) for ref in raw_refs if isinstance(ref, dict) and int(ref.get("certId") or 0) > 0]
+        if not cert_refs:
+            return
+
+        certs = await self.list_certificates()
+        cert_by_id = {c.cert_id: c for c in certs}
+        kept_refs: list[dict[str, Any]] = []
+        removed_cert_ids: list[int] = []
+        for ref in cert_refs:
+            cid = int(ref["certId"])
+            cert = cert_by_id.get(cid)
+            if cert is None:
+                kept_refs.append(ref)
+                continue
+            covers_removed = any(cert_pattern_matches(p, d) for p in cert.dns_names for d in removed)
+            covers_remaining = any(cert_pattern_matches(p, d) for p in cert.dns_names for d in remaining)
+            if covers_removed and not covers_remaining:
+                removed_cert_ids.append(cid)
+                continue
+            kept_refs.append(ref)
+
+        if not removed_cert_ids:
+            return
+
+        ssl_policy["certRefs"] = kept_refs
+        addresses = https_config.get("addresses") or [{"protocol": "https", "portRange": "443"}]
+        is_on = bool(https_config.get("isOn", True))
+        await self._post_tea(
+            "/servers/server/settings/https",
+            {
+                "serverId": str(server_id),
+                "isOn": "1" if is_on else "0",
+                "addresses": json.dumps(addresses, ensure_ascii=False),
+                "sslPolicyJSON": json.dumps(ssl_policy, ensure_ascii=False),
+            },
+        )
+        logger.info(
+            "Unbound orphaned certificate(s) %s from GoEdge Web server %d HTTPS policy",
+            removed_cert_ids,
+            server_id,
+        )
+
+    async def remove_domains_bound(self, cluster_id: str, domains: list[str]) -> None:
+        if not domains:
+            return
+        server_id = self._require_server_id(cluster_id)
         to_remove = {normalize_domain(d) for d in domains if d.strip()}
         if not to_remove:
             return
@@ -411,18 +531,22 @@ class GoEdgeWebProvider:
             changed = False
             for entry in existing:
                 name = normalize_domain(str(entry.get("name") or ""))
+                sub_names = list(entry.get("subNames") or [])
+                kept_subs = [s for s in sub_names if normalize_domain(str(s or "")) not in to_remove]
+                if len(kept_subs) != len(sub_names):
+                    changed = True
+
                 if name and name in to_remove:
                     changed = True
+                    if kept_subs:
+                        # Preserve surviving subNames by promoting the first one instead of dropping the whole entry.
+                        updated.append({**entry, "name": kept_subs[0], "subNames": kept_subs[1:]})
                     continue
-                sub_names = entry.get("subNames") or []
-                if sub_names:
-                    kept_subs = [s for s in sub_names if normalize_domain(str(s or "")) not in to_remove]
-                    if len(kept_subs) != len(sub_names):
-                        changed = True
-                        entry = {**entry, "subNames": kept_subs}
-                        if not name and not kept_subs:
-                            continue
-                updated.append(entry)
+
+                if len(kept_subs) != len(sub_names):
+                    entry = {**entry, "subNames": kept_subs}
+                if name or kept_subs:
+                    updated.append(entry)
 
             if changed:
                 await self._post_tea(
@@ -432,30 +556,45 @@ class GoEdgeWebProvider:
                         "serverNames": json.dumps(updated, ensure_ascii=False),
                     },
                 )
-                logger.info("Removed domain(s) from GoEdge Web server %d", server_id)
+                logger.info("Removed domain(s) %s from GoEdge Web server %d", sorted(to_remove), server_id)
+
+            remaining: set[str] = set()
+            for entry in updated:
+                n = normalize_domain(str(entry.get("name") or ""))
+                if n:
+                    remaining.add(n)
+                for s in entry.get("subNames") or []:
+                    sn = normalize_domain(str(s or ""))
+                    if sn:
+                        remaining.add(sn)
+            await self._unbind_orphaned_certs_locked(server_id, to_remove, remaining)
 
     async def _ensure_acme_user(self, email: str) -> int:
         target_email = email.strip().lower()
-        data = await self._post_tea("/servers/certs/acme/userOptions", {"platformUserId": "0"})
-        for user in data.get("users") or []:
-            if str(user.get("email") or "").strip().lower() == target_email:
+        target_provider = self._settings.goedge_acme_provider_code.strip().lower()
+        async with self._acme_user_lock:
+            data = await self._post_tea("/servers/certs/acme/userOptions", {"platformUserId": "0"})
+            for user in data.get("users") or []:
+                if str(user.get("email") or "").strip().lower() != target_email:
+                    continue
+                user_provider = str(user.get("providerCode") or "").strip().lower()
+                if user_provider and target_provider and user_provider != target_provider:
+                    continue
                 return int(user["id"])
 
-        created = await self._post_tea(
-            "/servers/certs/acme/users/createPopup",
-            {
-                "platformUserId": "0",
-                "email": target_email,
-                "providerCode": self._settings.goedge_acme_provider_code,
-                "accountId": "0",
-                "description": "Managed by cert-manager-goedge",
-            },
-        )
-        acme_user = created.get("acmeUser") or {}
-        user_id = int(acme_user.get("id") or 0)
-        if user_id <= 0:
-            raise ProviderError("GoEdge Web did not return a valid acmeUser.id")
-        return user_id
+            created = await self._post_tea(
+                "/servers/certs/acme/users/createPopup",
+                {
+                    "providerCode": self._settings.goedge_acme_provider_code,
+                    "email": target_email,
+                    "description": "Managed by cert-manager-goedge",
+                },
+            )
+            acme_user = created.get("acmeUser") or {}
+            user_id = int(acme_user.get("id") or 0)
+            if user_id <= 0:
+                raise ProviderError("GoEdge Web did not return a valid acmeUser.id")
+            return user_id
 
     async def trigger_http_issuance(
         self,
@@ -466,6 +605,31 @@ class GoEdgeWebProvider:
         normalized = [normalize_domain(d) for d in domains if d.strip()]
         if not normalized:
             return
+        self._require_server_id(cluster_id)
+        target_set = set(normalized)
+
+        # Deduplicate against existing pending/failed ACME tasks for the exact same domain set.
+        existing_tasks = await self.list_acme_tasks()
+        matching = [t for t in existing_tasks if set(t.domains) == target_set]
+        if matching:
+            latest = max(matching, key=lambda t: t.task_id)
+            if latest.task_id in self._running_task_ids:
+                logger.info(
+                    "Reusing in-flight GoEdge Web ACME task %d for %s",
+                    latest.task_id,
+                    normalized,
+                )
+                return
+            if latest.status in ("pending", "failed") and latest.task_id > 0:
+                self._schedule_acme_task(cluster_id, latest.task_id, normalized)
+                logger.info(
+                    "Resuming/retrying existing GoEdge Web ACME task %d (status=%s) for %s",
+                    latest.task_id,
+                    latest.status,
+                    normalized,
+                )
+                return
+
         acme_user_id = await self._ensure_acme_user(contact_email)
         form_items: list[tuple[str, str]] = [
             ("platformUserId", "0"),
@@ -482,11 +646,17 @@ class GoEdgeWebProvider:
 
         created = await self._post_tea("/servers/certs/acme/create", form_items)
         task_id = int(created.get("taskId") or 0)
-        if task_id > 0:
-            task = asyncio.create_task(self._run_acme_task(cluster_id, task_id, normalized))
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
-            logger.info("Scheduled GoEdge Web HTTP-01 ACME task %d for %s", task_id, normalized)
+        if task_id <= 0:
+            raise ProviderError(f"GoEdge Web did not return a valid ACME taskId for {normalized}")
+
+        self._schedule_acme_task(cluster_id, task_id, normalized)
+        logger.info("Scheduled GoEdge Web HTTP-01 ACME task %d for %s", task_id, normalized)
+
+    def _schedule_acme_task(self, cluster_id: str, task_id: int, domains: list[str]) -> None:
+        self._running_task_ids.add(task_id)
+        task = asyncio.create_task(self._run_acme_task(cluster_id, task_id, domains))
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     async def _run_acme_task(self, cluster_id: str, task_id: int, domains: list[str]) -> None:
         try:
@@ -510,5 +680,9 @@ class GoEdgeWebProvider:
                     cert_ids.append(cert.cert_id)
             if cert_ids:
                 await self.ensure_certs_bound(cluster_id, cert_ids)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.warning("GoEdge Web HTTP-01 ACME task %d failed for %s: %s", task_id, domains, exc)
+        finally:
+            self._running_task_ids.discard(task_id)

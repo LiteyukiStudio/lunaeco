@@ -11,6 +11,7 @@ CertStatusValue = Literal[
     "pending",
     "not-configured",
     "degraded",
+    "expired",
     "failed",
     "unavailable",
 ]
@@ -25,8 +26,8 @@ class DomainTLSEventPayload(BaseModel):
     projectId: str = ""
     applicationId: str = ""
     routeId: str = ""
-    domains: list[str] = Field(default_factory=list)
-    removedDomains: list[str] = Field(default_factory=list)
+    domains: list[str] = Field(default_factory=list, max_length=200)
+    removedDomains: list[str] = Field(default_factory=list, max_length=200)
     cnameTarget: str = ""
     contactEmail: str = ""
     force: bool = False

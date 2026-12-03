@@ -48,13 +48,14 @@ def find_best_covering_cert(
 ) -> tuple[CertRecord | None, str, str]:
     """Return (best_cert, matched_pattern, status) for a domain.
 
-    status is one of: 'ready', 'degraded', 'not-configured'.
+    status is one of: 'ready', 'degraded', 'expired', 'not-configured'.
     Prefers non-expired certs, exact matches over wildcard matches, and latest expiry.
     """
     current = now or datetime.now(UTC)
     warning_cutoff = current + timedelta(days=warning_days)
 
-    best: tuple[int, int, datetime, CertRecord, str] | None = None
+    best_active: tuple[int, int, datetime, CertRecord, str] | None = None
+    best_expired: tuple[int, datetime, CertRecord, str] | None = None
     for cert in certs:
         if not cert.is_on:
             continue
@@ -65,19 +66,26 @@ def find_best_covering_cert(
             if cert.not_after.tzinfo is not None
             else cert.not_after.replace(tzinfo=UTC)
         )
-        if not_after <= current:
-            continue
 
         for pat in cert.dns_names:
             if not cert_pattern_matches(pat, domain):
                 continue
-            is_healthy = 1 if not_after > warning_cutoff else 0
             is_exact = 1 if normalize_domain(pat) == normalize_domain(domain) else 0
-            candidate = (is_healthy, is_exact, not_after, cert, normalize_domain(pat))
-            if best is None or candidate[:3] > best[:3]:
-                best = candidate
+            if not_after <= current:
+                exp_candidate = (is_exact, not_after, cert, normalize_domain(pat))
+                if best_expired is None or exp_candidate[:2] > best_expired[:2]:
+                    best_expired = exp_candidate
+                continue
 
-    if best is None:
-        return None, "", "not-configured"
-    is_healthy, _, _, cert, matched_pattern = best
-    return cert, matched_pattern, ("ready" if is_healthy else "degraded")
+            is_healthy = 1 if not_after > warning_cutoff else 0
+            candidate = (is_healthy, is_exact, not_after, cert, normalize_domain(pat))
+            if best_active is None or candidate[:3] > best_active[:3]:
+                best_active = candidate
+
+    if best_active is not None:
+        is_healthy, _, _, cert, matched_pattern = best_active
+        return cert, matched_pattern, ("ready" if is_healthy else "degraded")
+    if best_expired is not None:
+        _, _, cert, matched_pattern = best_expired
+        return cert, matched_pattern, "expired"
+    return None, "", "not-configured"
